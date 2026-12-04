@@ -5,14 +5,16 @@
  * @module dsh-ffmpeg/tools
  */
 
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { constants, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFile, link, mkdtemp, rename, rm } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { basename, dirname, extname, join, resolve } from 'node:path'
 import {
   adjustArgs, concatArgs, concatListContent, cutArgs, ENCODE_PRESETS, encodeArgs,
   extractArgs, fmtSeconds, frameAtArgs, gifPaletteArgs, gifUseArgs, probeArgs, subtitleArgs,
-  type EncodePreset, type ExtractWhat, type RotateDeg,
+  subtitleFallbackCodec, subtitleTextCodec,
+  type EncodePreset, type ExtractSpec, type ExtractWhat, type RotateDeg,
 } from './args.js'
 import { type ResolvedFfmpegConfig } from './config.js'
 import { type ProcessRunner, type RunResult } from './exec.js'
@@ -221,6 +223,49 @@ export function buildProbeSummary(media: MediaInfo): string {
 
 /** 只接受 AAC 音轨的常见输出容器：音频流拷贝失败时回退转码。 */
 const AAC_CONTAINER_EXTS = ['.m4a', '.mp4', '.mov', '.m4v', '.3gp', '.3g2', '.aac']
+/** ffmpeg 报「编码与输出容器不匹配」的几种措辞：只有这类错误才值得换编码重试一次。 */
+const CONTAINER_MISMATCH = /not (?:currently )?supported in container|could not find tag for codec|unsupported subtitles? codec|subtitle codec [^\r\n]+ (?:is )?not supported|only [^\r\n]+ supported for WebM/i
+/** 剪辑实际时长与请求的容差（秒）：超过视为关键帧对齐等导致的偏差，需要提示。 */
+const CUT_DURATION_TOLERANCE_SECONDS = 0.5
+
+async function installExclusive(staged: string, output: string): Promise<void> {
+  try {
+    await link(staged, output)
+  } catch (error) {
+    // Some removable and network filesystems do not support hard links.
+    const code = (error as NodeJS.ErrnoException).code ?? ''
+    if (!['EPERM', 'EACCES', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV', 'EMLINK'].includes(code)) throw error
+    await copyFile(staged, output, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE)
+  }
+}
+
+/** Finish a single-file extraction before making it visible at its destination. */
+async function publishExtract(output: string, nextOutput: () => string, overwrite: boolean, write: (staged: string) => Promise<void>, signal?: AbortSignal): Promise<string> {
+  const directory = await mkdtemp(join(dirname(output), '.dsh-ffmpeg-'))
+  const staged = join(directory, basename(output))
+  try {
+    await write(staged)
+    throwIfAborted(signal)
+    if (overwrite) {
+      await rename(staged, output)
+      return output
+    }
+    for (let attempt = 0; attempt < 1000; attempt++) {
+      throwIfAborted(signal)
+      try {
+        await installExclusive(staged, output)
+        return output
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+        output = nextOutput()
+      }
+    }
+    throw new Error('找不到可用的输出文件名，请更换文件名后重试。')
+  } finally {
+    // Cleanup is confined to this invocation, including after a failed retry.
+    await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => {})
+  }
+}
 
 // ---------- 工具构建 ----------
 
@@ -266,9 +311,22 @@ export function buildFfmpegTools(config: ResolvedFfmpegConfig, runner: ProcessRu
     timeoutMs: Math.min(timeout, 60000),
   }
 
+  /** 探测输出文件的真实时长（秒）；探测失败不影响主流程，返回 null。 */
+  async function probeDurationSeconds(file: string, signal: AbortSignal | undefined): Promise<number | null> {
+    try {
+      const argv = [cfg.ffprobePath, '-v', 'error', '-show_entries', 'format=duration', '-of', 'json', file]
+      const result = await runChecked(runner, argv, Math.min(timeout, 10000), 'ffprobe', signal)
+      const seconds = parseProbeJson(result.stdout).durationSeconds
+      return seconds !== null && seconds >= 0 ? seconds : null
+    } catch {
+      throwIfAborted(signal)
+      return null
+    }
+  }
+
   const cut: FfmpegToolDefinition = {
     name: 'ffmpeg_cut',
-    description: '剪辑视频片段。默认流拷贝（极快、关键帧对齐）；reencode=true 时精确到帧重编码（慢）。start 为起始时间（秒或 HH:MM:SS.mmm，默认 0）；end 与 duration 至少给一个（end 优先）。输出默认放在输入同目录，同名自动加序号。',
+    description: '剪辑视频片段。默认流拷贝，起点受关键帧影响。reencode=true 时按帧重编码。结果包含请求时长 duration 和实测时长 actualDuration，测量失败时后者为 null。start 为起始时间（秒或 HH:MM:SS.mmm，默认 0），end 与 duration 至少给一个（end 优先）。输出默认放在输入同目录，同名自动加序号。',
     parameters: compileParameters({
       input: { type: 'string', required: true, description: '输入文件（必填）。' },
       start: { type: 'string', description: '起始时间（秒或 HH:MM:SS.mmm，默认 0）。' },
@@ -278,10 +336,26 @@ export function buildFfmpegTools(config: ResolvedFfmpegConfig, runner: ProcessRu
       reencode: { type: 'boolean', description: '是否精确重编码（默认 false=流拷贝）。' },
     }),
     output: {
-      schema: produceSchema,
+      schema: {
+        ...produceSchema,
+        properties: {
+          ...produceSchema.properties,
+          start: { type: 'number' },
+          duration: { type: 'number', description: 'Requested seconds' },
+          actualDuration: { oneOf: [{ type: 'number' }, { type: 'null' }], description: 'Measured output seconds' },
+          reencode: { type: 'boolean' },
+          note: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+        },
+      },
       render: buildTextRenderer((_args, value) => {
         const rec = asRecord(value)
-        return ['剪辑完成：' + rec.output + '（' + fmtSeconds(Number(rec.duration ?? 0)) + ' 秒' + (rec.reencode === true ? '，已重编码' : '，流拷贝') + '）']
+        const requested = fmtSeconds(Number(rec.duration ?? 0))
+        const actual = typeof rec.actualDuration === 'number' ? fmtSeconds(rec.actualDuration) : null
+        let durationText = '请求 ' + requested + ' 秒，实际时长未测得'
+        if (actual !== null) durationText = actual === requested ? actual + ' 秒' : '请求 ' + requested + ' 秒，实际 ' + actual + ' 秒'
+        const lines = ['剪辑完成：' + rec.output + '（' + durationText + '，' + (rec.reencode === true ? '已重编码' : '流拷贝') + '）']
+        if (typeof rec.note === 'string') lines.push('提示：' + rec.note)
+        return lines
       }),
     },
     async execute(rawArgs: unknown, exec) {
@@ -300,7 +374,15 @@ export function buildFfmpegTools(config: ResolvedFfmpegConfig, runner: ProcessRu
       const reencode = args.reencode === true
       const output = resolveOutputPath(input, optionalString(args, 'output'), '.cut', extname(input) || '.mp4', cfg.overwrite, executionCwd(exec))
       await runChecked(runner, cutArgs(cfg.ffmpegPath, { input, start, duration, output, overwrite: cfg.overwrite, reencode }), timeout, 'ffmpeg 剪辑', exec?.signal)
-      return { output, start, duration, reencode }
+      // 流拷贝按关键帧对齐：-ss 落到 start 之前最近的关键帧，片段可能提前开始、比请求的长。探测真实时长，偏差大时明确提示
+      const actualDuration = await probeDurationSeconds(output, exec?.signal)
+      let note: string | null = null
+      if (actualDuration !== null && Math.abs(actualDuration - duration) > CUT_DURATION_TOLERANCE_SECONDS) {
+        if (actualDuration < duration) note = '实际片段短于请求区间，请核对源文件的结尾和剪辑范围。'
+        else if (reencode) note = '实际片段长于请求区间，请核对输出流的时间戳。'
+        else note = '流拷贝按关键帧对齐，片段可能提前开始。需要精确起点时可用 reencode=true。'
+      }
+      return { output, start, duration, reencode, actualDuration, note }
     },
     timeoutMs: timeout,
   }
@@ -480,31 +562,36 @@ export function buildFfmpegTools(config: ResolvedFfmpegConfig, runner: ProcessRu
       const duration = optionalTime(args, 'duration')
       const fps = optionalNumber(args, 'fps')
       const streamIndex = typeof args.streamIndex === 'number' && Number.isInteger(args.streamIndex) && args.streamIndex >= 0 ? args.streamIndex : 0
-      let output: string
-      if (what === 'audio') {
-        output = resolveOutputPath(input, optionalString(args, 'output'), '.audio', '.m4a', cfg.overwrite, executionCwd(exec))
-      } else if (what === 'frame') {
-        output = resolveOutputPath(input, optionalString(args, 'output'), '.frame', '.png', cfg.overwrite, executionCwd(exec))
-      } else if (what === 'subtitle') {
-        output = resolveOutputPath(input, optionalString(args, 'output'), '.subtitle', '.srt', cfg.overwrite, executionCwd(exec))
-      } else {
-        output = resolveFramePattern(input, optionalString(args, 'output'), cfg.overwrite, executionCwd(exec))
+      const explicit = optionalString(args, 'output')
+      const cwd = executionCwd(exec)
+      const selectOutput = () => {
+        if (what === 'frames') return resolveFramePattern(input, explicit, cfg.overwrite, cwd)
+        const extension = what === 'audio' ? '.m4a' : what === 'subtitle' ? '.srt' : '.png'
+        return resolveOutputPath(input, explicit, '.' + what, extension, cfg.overwrite, cwd)
       }
-      const spec = { input, what: what as ExtractWhat, output, overwrite: cfg.overwrite, start, duration, fps, streamIndex }
-      try {
-        await runChecked(runner, extractArgs(cfg.ffmpegPath, spec), timeout, 'ffmpeg 提取', exec?.signal)
-      } catch (error) {
-        throwIfAborted(exec?.signal)
-        if (what !== 'audio') throw error
-        const detail = error instanceof Error ? error.message : String(error)
-        // 只有「编码不被容器支持」才值得换 AAC；超时/取消/权限等原样抛出，避免重试一次翻倍
-        if (!/not currently supported in container|Could not find tag for codec/i.test(detail)) throw error
-        if (!AAC_CONTAINER_EXTS.includes(extname(output).toLowerCase())) {
-          throw new Error('ffmpeg 提取失败：音频编码无法原样复制到 ' + (extname(output) || '该') + ' 容器。请把 output 改成 .m4a（会自动转码为 AAC），或使用与输入音轨匹配的输出扩展名。原始错误：' + detail)
+      let output = selectOutput()
+      const audioFallback = what === 'audio' && AAC_CONTAINER_EXTS.includes(extname(output).toLowerCase())
+      const subtitleFallback = what === 'subtitle' ? subtitleFallbackCodec(output) : null
+      const write = async (filename: string) => {
+        const spec: ExtractSpec = { input, what: what as ExtractWhat, output: filename, overwrite: cfg.overwrite, start, duration, fps, streamIndex }
+        try {
+          await runChecked(runner, extractArgs(cfg.ffmpegPath, spec), timeout, 'ffmpeg 提取', exec?.signal)
+        } catch (error) {
+          throwIfAborted(exec?.signal)
+          const detail = error instanceof Error ? error.message : String(error)
+          if (!CONTAINER_MISMATCH.test(detail)) throw error
+          if (what === 'audio' && !audioFallback) {
+            throw new Error('ffmpeg 提取失败：音频编码无法原样复制到 ' + (extname(output) || '该') + ' 容器。请把 output 改成 .m4a（会自动转码为 AAC），或使用与输入音轨匹配的输出扩展名。原始错误：' + detail)
+          }
+          if (!audioFallback && subtitleFallback === null) throw error
+          const retry = extractArgs(cfg.ffmpegPath, { ...spec, overwrite: true, transcodeAudio: audioFallback, transcodeSubtitle: subtitleFallback ?? undefined })
+          await runChecked(runner, retry, timeout, audioFallback ? 'ffmpeg 提取（音轨转 AAC）' : 'ffmpeg 提取（字幕转码）', exec?.signal)
         }
-        // m4a 等 AAC 容器不支持非 AAC 流拷贝：回退 -c:a aac；首次失败可能留下半成品，用 -y 覆盖
-        await runChecked(runner, extractArgs(cfg.ffmpegPath, { ...spec, overwrite: true, transcodeAudio: true }), timeout, 'ffmpeg 提取（音轨转 AAC）', exec?.signal)
       }
+      // Sequence and multi-file muxers keep their original output layout.
+      if (audioFallback || subtitleFallback || (what === 'subtitle' && subtitleTextCodec(output))) {
+        output = await publishExtract(output, selectOutput, cfg.overwrite, write, exec?.signal)
+      } else await write(output)
       return { output, what, start: start ?? null, duration: duration ?? null, fps: fps ?? null, streamIndex }
     },
     timeoutMs: timeout,

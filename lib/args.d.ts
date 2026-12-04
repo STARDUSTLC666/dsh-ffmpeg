@@ -78,8 +78,13 @@ export interface ExtractSpec {
     maxFrames?: number;
     /** 音频流拷贝失败后回退 AAC 重编码（tools 层在 AAC 容器里触发）。 */
     transcodeAudio?: boolean;
+    /** 字幕流拷贝失败后回退到的字幕编码（tools 层按输出容器选择）。 */
+    transcodeSubtitle?: string;
 }
-/** 提取：音频（拷贝）/ 抽帧序列 / 单帧 / 字幕流。 */
+/** 输出是纯文本字幕容器时返回应写入的字幕编码，否则 null。 */
+export declare function subtitleTextCodec(output: string): string | null;
+export declare function subtitleFallbackCodec(output: string): string | null;
+/** 提取：音频（拷贝，AAC 容器内失败回退转码）/ 抽帧序列 / 单帧 / 字幕流（文本容器直接转码，其余拷贝失败回退）。 */
 export declare function extractArgs(ffmpeg: string, spec: ExtractSpec): string[];
 /** 定点抽帧：在指定时间点取一帧。 */
 export declare function frameAtArgs(ffmpeg: string, spec: {

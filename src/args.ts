@@ -5,6 +5,8 @@
  * @module dsh-ffmpeg/args
  */
 
+import { extname } from 'node:path'
+
 /** 秒数格式化为 ffmpeg 友好的定点字符串。 */
 export function fmtSeconds(seconds: number): string {
   return seconds.toFixed(3)
@@ -172,9 +174,26 @@ export interface ExtractSpec {
   maxFrames?: number
   /** 音频流拷贝失败后回退 AAC 重编码（tools 层在 AAC 容器里触发）。 */
   transcodeAudio?: boolean
+  /** 字幕流拷贝失败后回退到的字幕编码（tools 层按输出容器选择）。 */
+  transcodeSubtitle?: string
 }
 
-/** 提取：音频（拷贝）/ 抽帧序列 / 单帧 / 字幕流。 */
+/** 纯文本字幕容器 → 对应字幕编码；.mkv/.mp4 等能装多种编码的容器不在表内（走流拷贝）。 */
+const SUBTITLE_TEXT_CODECS: Record<string, string> = { '.srt': 'srt', '.vtt': 'webvtt', '.webvtt': 'webvtt', '.ass': 'ass', '.ssa': 'ass' }
+
+/** 输出是纯文本字幕容器时返回应写入的字幕编码，否则 null。 */
+export function subtitleTextCodec(output: string): string | null {
+  return SUBTITLE_TEXT_CODECS[extname(output).toLowerCase()] ?? null
+}
+
+/** 只为已知容器选择兼容的文本字幕编码。 */
+const SUBTITLE_CONTAINER_CODECS: Record<string, string> = { '.mkv': 'srt', '.mks': 'srt', '.webm': 'webvtt', '.mp4': 'mov_text', '.m4v': 'mov_text', '.mov': 'mov_text', '.3gp': 'mov_text', '.3g2': 'mov_text' }
+
+export function subtitleFallbackCodec(output: string): string | null {
+  return SUBTITLE_CONTAINER_CODECS[extname(output).toLowerCase()] ?? null
+}
+
+/** 提取：音频（拷贝，AAC 容器内失败回退转码）/ 抽帧序列 / 单帧 / 字幕流（文本容器直接转码，其余拷贝失败回退）。 */
 export function extractArgs(ffmpeg: string, spec: ExtractSpec): string[] {
   const flag = overwriteFlag(spec.overwrite)
   if (spec.what === 'audio') {
@@ -184,7 +203,11 @@ export function extractArgs(ffmpeg: string, spec: ExtractSpec): string[] {
     return [ffmpeg, flag, '-i', spec.input, '-vn', '-c', 'copy', spec.output]
   }
   if (spec.what === 'subtitle') {
-    return [ffmpeg, flag, '-i', spec.input, '-map', '0:s:' + spec.streamIndex, '-c', 'copy', spec.output]
+    const codec = spec.transcodeSubtitle ?? subtitleTextCodec(spec.output)
+    const ext = extname(spec.output).toLowerCase()
+    // FFmpeg 不会从 .webvtt 或 .mks 自动选择字幕封装格式。
+    const muxer = ext === '.webvtt' ? ['-f', 'webvtt'] : ext === '.mks' ? ['-f', 'matroska'] : []
+    return [ffmpeg, flag, '-i', spec.input, '-map', '0:s:' + spec.streamIndex, '-c:s', codec ?? 'copy', ...muxer, spec.output]
   }
   if (spec.what === 'frame') {
     const parts = [ffmpeg, flag, '-i', spec.input]

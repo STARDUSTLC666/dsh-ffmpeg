@@ -46,11 +46,11 @@ dsh plugin --profile web remove dsh-ffmpeg
 | 工具 | 作用 | 关键参数 |
 | :-- | :-- | :-- |
 | `ffmpeg_probe` | 探测媒体信息（格式/时长/分辨率/帧率/码率/音轨/字幕轨；多视频流时返回完整 videos 列表） | `input` 必填 |
-| `ffmpeg_cut` | 剪辑片段（默认流拷贝秒级，可精确重编码） | `input` 必填；`start`/`end`/`duration` |
+| `ffmpeg_cut` | 默认按关键帧快速剪辑。结果保留请求时长 `duration`，另列成品实测时长 `actualDuration`，测量失败时为 `null`。精确剪辑可用 `reencode=true` | `input` 必填，另给 `end` 或 `duration`，`start` 可选 |
 | `ffmpeg_concat` | 拼接 2-20 个片段；重编码时等比补边到同一画布，混合无声片段会补静音并保留其余原声 | `inputs` 数组必填；`reencode=true` 时可用 `width` + `height`、`fps` 指定输出 |
 | `ffmpeg_encode` | 转码（B 站 1080p/4K、竖屏 1080p、web-720p 预设 + crf/fps/scale 覆盖） | `input` 必填；`preset` 可选 |
 | `ffmpeg_subtitle` | 字幕烧录（SRT/ASS 硬字幕） | `input`+`subtitle` 必填 |
-| `ffmpeg_extract` | 提取音轨（m4a，非 AAC 自动转 AAC）/ 抽帧序列 / 单帧 / 字幕流 | `input`+`what` 必填 |
+| `ffmpeg_extract` | 提取音轨（默认 M4A，不兼容时转 AAC）、单帧、连续帧或指定字幕轨。MP4 内嵌文本字幕可导出为 SRT、WebVTT、ASS。位图字幕转文字需要 OCR | `input` 和 `what` 必填，字幕轨用 `streamIndex` 选择，首轨为 0 |
 | `ffmpeg_gif` | 视频转高质量 GIF（两遍调色板） | `input` 必填；`fps`/`width`/`duration` 可选 |
 | `ffmpeg_frames` | 批量抽帧给视觉模型读图（定间隔或指定时间点，PNG/JPG） | `input` 必填；`every`/`times` 二选一 |
 | `ffmpeg_storyboard` | 按时长均匀采样拼接单张 PNG 视频总览图，返回每格目标时间 | `input` 必填；`count`/`columns`/`width`/`start`/`end` 可选 |
@@ -98,7 +98,7 @@ ffmpeg_health {}
 
 ```bash
 pnpm install
-pnpm test       # 构建 + 126 个测试
+pnpm test       # 构建 + 136 个测试，含 FFmpeg 和 ffprobe 的真实媒体用例
 ```
 
 ## License

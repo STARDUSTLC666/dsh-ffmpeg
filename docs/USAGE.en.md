@@ -46,11 +46,11 @@ Override the plugin row in your profile's `cordis.patch.yml` (defaults apply whe
 | Tool | Purpose | Key parameters |
 | :-- | :-- | :-- |
 | `ffmpeg_probe` | Probe media info (format/duration/resolution/fps/bitrate/audio/subtitle streams; multi-video files return a full videos list) | `input` required |
-| `ffmpeg_cut` | Cut a clip (stream copy by default, accurate re-encode optional) | `input` required; `start`/`end`/`duration` |
+| `ffmpeg_cut` | Stream-copy a clip at keyframes or set `reencode=true` for a precise cut. The result includes the requested `duration` and the measured `actualDuration` in seconds. The latter is `null` if measurement fails. | Provide `input` and either `end` or `duration`. The `start` is optional. |
 | `ffmpeg_concat` | Join 2-20 clips; re-encoding normalizes size/fps/SAR with letterboxing and fills silent clips while keeping other audio | `inputs` required; with `reencode=true`, optionally set `width` + `height` and `fps` |
 | `ffmpeg_encode` | Transcode with presets (bilibili 1080p/4K, vertical 1080p, web-720p) plus crf/fps/scale overrides | `input` required; `preset` optional |
 | `ffmpeg_subtitle` | Burn subtitles (SRT/ASS hard subs) | `input` + `subtitle` required |
-| `ffmpeg_extract` | Extract audio (m4a; non-AAC is auto-transcoded to AAC) / frame sequences / single frame / subtitle stream | `input` + `what` required |
+| `ffmpeg_extract` | Extract audio (M4A by default, with AAC conversion when needed), a frame, a frame sequence, or a subtitle track. MP4 text subtitles can be saved as SRT, WebVTT, or ASS. Converting bitmap subtitles to text requires OCR. | Provide `input` and `what`. For subtitles, `streamIndex` selects a track starting at 0. |
 | `ffmpeg_gif` | Video to high-quality GIF (two-pass palette) | `input` required; `fps`/`width`/`duration` optional |
 | `ffmpeg_frames` | Batch-extract frames for vision models (fixed interval or explicit timestamps, PNG/JPG) | `input` required; `every` or `times` (`maxFrames`/`outputDir`/`format` optional) |
 | `ffmpeg_storyboard` | Uniformly sample frames into one PNG contact sheet with per-cell target times | `input` required; `count`/`columns`/`width`/`start`/`end`/`output` optional |
@@ -98,7 +98,7 @@ Run `ffmpeg_health` first: it probes ffmpeg and ffprobe separately, prints the e
 
 ```bash
 pnpm install
-pnpm test       # build + 126 tests
+pnpm test       # build + 136 tests, including media checks with local FFmpeg and ffprobe
 ```
 
 ## License

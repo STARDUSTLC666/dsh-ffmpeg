@@ -5,7 +5,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, existsSync, statSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, existsSync, readFileSync, statSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildFfmpegTools, resolveConfig } from '../lib/index.js'
@@ -172,6 +172,29 @@ test('端到端：subtitle 烧录硬字幕', { skip: !hasFfmpeg || !hasSubtitleF
     const info = await probe.execute({ input: out.output })
     assert.equal(info.video.width, 160)
     assert.equal(info.video.codec, 'h264')
+  } finally {
+    rmSync(work, { recursive: true, force: true })
+  }
+})
+
+test('端到端：mp4 内嵌 mov_text 字幕提取为 .srt；流拷贝剪辑报出比请求长的实际时长', { skip: !hasFfmpeg }, async () => {
+  const work = mkdtempSync(join(tmpdir(), 'dsh-ffmpeg-extract-sub-'))
+  try {
+    const video = join(work, 'embedded.mp4')
+    const srt = join(work, 'sub.srt')
+    writeFileSync(srt, '1\n00:00:00,000 --> 00:00:01,000\nhello subtitle\n', 'utf8')
+    // x264 默认 GOP 250 帧：12 秒内只有第 0 帧是关键帧，正好制造「start 之后很久才有下一个关键帧」的源
+    const gen = ffmpegRun(['-y', '-f', 'lavfi', '-i', 'testsrc=size=160x90:rate=15', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=12', '-i', srt, '-map', '0:v', '-map', '1:a', '-map', '2:s', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-c:s', 'mov_text', '-t', '12', video])
+    assert.equal(gen.status, 0, stderrTail(gen))
+    const tools = makeTools()
+    const extract = tools.find((t) => t.name === 'ffmpeg_extract')
+    const cut = tools.find((t) => t.name === 'ffmpeg_cut')
+    const out = await extract.execute({ input: video, what: 'subtitle' })
+    assert.ok(existsSync(out.output), 'mp4 内嵌 mov_text 字幕应能提取为 .srt')
+    assert.match(readFileSync(out.output, 'utf8'), /hello subtitle/)
+    const clip = await cut.execute({ input: video, start: 2, duration: 3 })
+    assert.ok(clip.actualDuration > 3.5, '流拷贝从上一个关键帧开始，实际时长应明显长于请求：' + clip.actualDuration)
+    assert.match(clip.note, /关键帧对齐/)
   } finally {
     rmSync(work, { recursive: true, force: true })
   }

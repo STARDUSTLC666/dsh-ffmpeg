@@ -1,5 +1,14 @@
 # 更新记录
 
+## 0.7.23 (2026-12-04)
+
+- MP4 内嵌的 mov_text 字幕现在可导出为 SRT、WebVTT 或 ASS。提取到 MKV 或 MP4 时优先复制字幕轨，编码不兼容时再转换。失败或取消会保留已有目标文件。
+- 剪辑结果保留请求时长 `duration`，另列成品实测时长 `actualDuration`。测量失败时显示「实际时长未测得」，较长和较短的成品有不同提示。
+- Export embedded MP4 text subtitles as SRT, WebVTT, or ASS. MKV and MP4 extraction first tries a stream copy and converts incompatible subtitle codecs. An interrupted or failed extraction preserves an existing destination.
+- Clip results keep the requested `duration` and report the measured `actualDuration`. Unavailable measurements are explicit, with separate guidance for shorter and longer clips.
+
+感谢 @jietian10 提供复现样例、补丁和测试。[Issue #8](https://github.com/STARDUSTLC666/dsh-ffmpeg/issues/8)
+
 ## 0.7.22 (2026-11-28)
 
 - 平均帧率为零或无效时，媒体探测改用有效的备用帧率，供分镜采样使用。

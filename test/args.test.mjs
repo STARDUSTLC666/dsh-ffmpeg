@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   probeArgs, cutArgs, concatArgs, concatListContent, encodeArgs, subtitleArgs, extractArgs,
   gifPaletteArgs, gifUseArgs, fmtSeconds, escapeFilterPath, ENCODE_PRESETS,
+  subtitleTextCodec, subtitleFallbackCodec,
 } from '../lib/index.js'
 
 test('probeArgs 生成 ffprobe JSON 探测命令', () => {
@@ -74,7 +75,7 @@ test('extractArgs audio 流拷贝 / subtitle 映射 / 单帧 / 抽帧', () => {
   assert.deepEqual(extractArgs('ffmpeg', { input: 'in.mp4', what: 'audio', output: 'a.m4a', overwrite: false, streamIndex: 0 }),
     ['ffmpeg', '-n', '-i', 'in.mp4', '-vn', '-c', 'copy', 'a.m4a'])
   assert.deepEqual(extractArgs('ffmpeg', { input: 'in.mp4', what: 'subtitle', output: 's.srt', overwrite: false, streamIndex: 1 }),
-    ['ffmpeg', '-n', '-i', 'in.mp4', '-map', '0:s:1', '-c', 'copy', 's.srt'])
+    ['ffmpeg', '-n', '-i', 'in.mp4', '-map', '0:s:1', '-c:s', 'srt', 's.srt'])
   assert.deepEqual(extractArgs('ffmpeg', { input: 'in.mp4', what: 'frame', output: 'f.png', overwrite: false, streamIndex: 0, start: 3 }),
     ['ffmpeg', '-n', '-i', 'in.mp4', '-ss', '3.000', '-frames:v', '1', 'f.png'])
   const frames = extractArgs('ffmpeg', { input: 'in.mp4', what: 'frames', output: 'seq-%03d.png', overwrite: false, streamIndex: 0, fps: 2, duration: 4 })
@@ -102,6 +103,23 @@ test('extractArgs audio 回退重编码：transcodeAudio=true 用 -c:a aac', () 
   assert.deepEqual(extractArgs('ffmpeg', {
     input: 'in.webm', what: 'audio', output: 'a.m4a', overwrite: true, streamIndex: 0, transcodeAudio: true,
   }), ['ffmpeg', '-y', '-i', 'in.webm', '-vn', '-c:a', 'aac', 'a.m4a'])
+})
+
+test('extractArgs subtitle：文本容器按扩展名转码，其余容器拷贝，transcodeSubtitle 指定回退编码', () => {
+  const base = { input: 'in.mp4', what: 'subtitle', overwrite: false, streamIndex: 0 }
+  // mp4 内嵌 mov_text 装不进 .srt/.vtt/.ass：必须按扩展名转成对应文本编码，而不是 -c copy
+  assert.deepEqual(extractArgs('ffmpeg', { ...base, output: 'zh.SRT' }), ['ffmpeg', '-n', '-i', 'in.mp4', '-map', '0:s:0', '-c:s', 'srt', 'zh.SRT'])
+  assert.deepEqual(extractArgs('ffmpeg', { ...base, output: 'en.vtt' }), ['ffmpeg', '-n', '-i', 'in.mp4', '-map', '0:s:0', '-c:s', 'webvtt', 'en.vtt'])
+  assert.deepEqual(extractArgs('ffmpeg', { ...base, output: 'zh.ass' }), ['ffmpeg', '-n', '-i', 'in.mp4', '-map', '0:s:0', '-c:s', 'ass', 'zh.ass'])
+  // .mkv/.mp4 能装多种编码：先流拷贝；拷贝被容器拒绝时由 tools 层传入回退编码
+  assert.deepEqual(extractArgs('ffmpeg', { ...base, output: 'zh.mkv' }), ['ffmpeg', '-n', '-i', 'in.mp4', '-map', '0:s:0', '-c:s', 'copy', 'zh.mkv'])
+  assert.deepEqual(extractArgs('ffmpeg', { ...base, output: 'zh.mkv', overwrite: true, transcodeSubtitle: 'srt' }), ['ffmpeg', '-y', '-i', 'in.mp4', '-map', '0:s:0', '-c:s', 'srt', 'zh.mkv'])
+  assert.equal(subtitleTextCodec('a.srt'), 'srt')
+  assert.equal(subtitleTextCodec('a.MKV'), null)
+  assert.equal(subtitleFallbackCodec('a.mkv'), 'srt')
+  assert.equal(subtitleFallbackCodec('a.mp4'), 'mov_text')
+  assert.equal(subtitleFallbackCodec('a.unknown'), null)
+  assert.deepEqual(extractArgs('ffmpeg', { ...base, output: 'a.webvtt' }).slice(-5), ['-c:s', 'webvtt', '-f', 'webvtt', 'a.webvtt'])
 })
 
 test('concatArgs 重编码：任一输入无音轨时用 a=0，全有才 a=1', () => {

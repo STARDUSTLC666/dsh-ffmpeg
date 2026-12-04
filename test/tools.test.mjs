@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { buildFfmpegTools, resolveConfig } from '../lib/index.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'dsh-ffmpeg-tools-'))
@@ -19,6 +19,7 @@ function makeRunner(results = []) {
     async run(argv, options) {
       calls.push({ argv: [...argv], timeoutMs: options?.timeoutMs ?? null, signal: options?.signal ?? null })
       const preset = results.shift()
+      if (!preset?.exitCode && basename(dirname(argv.at(-1))).startsWith('.dsh-ffmpeg-')) writeFileSync(argv.at(-1), 'encoded')
       return { exitCode: preset?.exitCode ?? 0, signal: preset?.signal ?? null, stdout: preset?.stdout ?? '', stderr: preset?.stderr ?? '' }
     },
   }
@@ -309,10 +310,13 @@ test('ffmpeg_extract audio：流拷贝失败自动回退转 AAC', async () => {
     { exitCode: 0 },
   ])
   const extract = buildFfmpegTools(cfg, runner).find((t) => t.name === 'ffmpeg_extract')
-  const value = await extract.execute({ input, what: 'audio' })
-  assert.equal(value.output, join(dir, 'video.audio.m4a'))
+  const target = join(dir, 'retry-audio.m4a')
+  const value = await extract.execute({ input, what: 'audio', output: target })
+  assert.equal(value.output, target)
   assert.equal(runner.calls.length, 2)
-  assert.deepEqual(runner.calls[1].argv, ['ffmpeg', '-y', '-i', input, '-vn', '-c:a', 'aac', join(dir, 'video.audio.m4a')])
+  const staged = runner.calls[0].argv.at(-1)
+  assert.notEqual(staged, target)
+  assert.deepEqual(runner.calls[1].argv, ['ffmpeg', '-y', '-i', input, '-vn', '-c:a', 'aac', staged])
 })
 
 test('ffmpeg_concat 重编码：无声输入补静音，保留其他输入的音轨', async () => {
@@ -358,6 +362,137 @@ test('concat rejects missing video and unknown silent duration instead of writin
   const unknown = makeRunner([{ stdout: JSON.stringify({ streams: [...streams, { codec_type: 'audio' }] }) }, { stdout: JSON.stringify({ streams }) }])
   await assert.rejects(buildFfmpegTools(cfg, unknown).find(t => t.name === 'ffmpeg_concat').execute({ inputs: [input, input], reencode: true }), /无声片段的时长/)
   assert.equal(unknown.calls.length, 2, 'validation must not invoke ffmpeg')
+})
+
+test('ffmpeg_cut：流拷贝实际时长偏差大时返回 actualDuration 并提示关键帧对齐', async () => {
+  // 第一次 ffmpeg 剪辑成功，第二次 ffprobe 报出真实时长（关键帧对齐后比请求长）
+  const runner = makeRunner([{ exitCode: 0 }, { exitCode: 0, stdout: JSON.stringify({ format: { duration: '5.088' } }) }])
+  const cut = buildFfmpegTools(cfg, runner).find((t) => t.name === 'ffmpeg_cut')
+  const value = await cut.execute({ input, start: 2, duration: 3 })
+  assert.equal(runner.calls.length, 2)
+  assert.equal(runner.calls[1].argv[0], 'ffprobe')
+  assert.equal(value.actualDuration, 5.088)
+  assert.match(value.note, /关键帧对齐.*reencode=true/)
+  const text = cut.output.render({}, value).map((p) => p.text)
+  assert.deepEqual(text, ['剪辑完成：' + value.output + '（请求 3.000 秒，实际 5.088 秒，流拷贝）\n提示：' + value.note])
+})
+
+test('ffmpeg_cut：实际时长与请求一致时不提示；探测失败不影响结果', async () => {
+  const consistent = makeRunner([{ exitCode: 0 }, { exitCode: 0, stdout: JSON.stringify({ format: { duration: '3.02' } }) }])
+  const cut = buildFfmpegTools(cfg, consistent).find((t) => t.name === 'ffmpeg_cut')
+  const value = await cut.execute({ input, start: 2, duration: 3 })
+  assert.equal(value.actualDuration, 3.02)
+  assert.equal(value.note, null)
+  assert.deepEqual(cut.output.render({}, value).map((p) => p.text), ['剪辑完成：' + value.output + '（请求 3.000 秒，实际 3.020 秒，流拷贝）'])
+  const broken = makeRunner([{ exitCode: 0 }, { exitCode: 1, stderr: 'ffprobe exploded' }])
+  const fallback = await buildFfmpegTools(cfg, broken).find((t) => t.name === 'ffmpeg_cut').execute({ input, start: 2, duration: 3 })
+  assert.equal(fallback.actualDuration, null)
+  assert.equal(fallback.note, null)
+  assert.match(cut.output.render({}, fallback)[0].text, /请求 3\.000 秒，实际时长未测得/)
+})
+
+test('ffmpeg_extract subtitle：.srt 等文本容器直接按文本编码转码（单次调用）', async () => {
+  const runner = makeRunner()
+  const extract = buildFfmpegTools(cfg, runner).find((t) => t.name === 'ffmpeg_extract')
+  const value = await extract.execute({ input, what: 'subtitle' })
+  assert.equal(value.output, join(dir, 'video.subtitle.srt'))
+  assert.equal(runner.calls.length, 1)
+  const staged = runner.calls[0].argv.at(-1)
+  assert.notEqual(staged, value.output)
+  assert.deepEqual(runner.calls[0].argv, ['ffmpeg', '-n', '-i', input, '-map', '0:s:0', '-c:s', 'srt', staged])
+  assert.equal(existsSync(dirname(staged)), false)
+})
+
+test('ffmpeg_extract subtitle：容器拒绝拷贝时按容器回退编码重试', async () => {
+  const runner = makeRunner([
+    { exitCode: 1, stderr: '[matroska @ 0x0] Unsupported subtitles codec: mov_text' },
+    { exitCode: 0 },
+  ])
+  const extract = buildFfmpegTools(cfg, runner).find((t) => t.name === 'ffmpeg_extract')
+  const output = join(dir, 'zh.mkv')
+  await extract.execute({ input, what: 'subtitle', output })
+  assert.equal(runner.calls.length, 2)
+  const staged = runner.calls[0].argv.at(-1)
+  assert.notEqual(staged, output)
+  assert.deepEqual(runner.calls[0].argv.slice(-3), ['-c:s', 'copy', staged])
+  assert.deepEqual(runner.calls[1].argv, ['ffmpeg', '-y', '-i', input, '-map', '0:s:0', '-c:s', 'srt', staged])
+  // .srt 已是直接转码，再报不匹配说明源是位图字幕：不重试、原样抛出
+  const bitmap = makeRunner([{ exitCode: 1, stderr: 'Unsupported subtitles codec: pgs' }])
+  await assert.rejects(
+    () => buildFfmpegTools(cfg, bitmap).find((t) => t.name === 'ffmpeg_extract').execute({ input, what: 'subtitle' }),
+    /ffmpeg 提取失败.*Unsupported subtitles codec/,
+  )
+  assert.equal(bitmap.calls.length, 1)
+})
+
+test('ffmpeg_extract：失败不留本次创建的半成品，运行前已存在的文件不动', async () => {
+  const output = join(dir, 'partial.m4a')
+  // 模拟 ffmpeg -n：目标不存在才创建（随后失败留下空文件），已存在则原样未动
+  const leaky = {
+    async run(argv) {
+      const target = argv.at(-1)
+      if (!existsSync(target)) writeFileSync(target, '')
+      return { exitCode: 1, signal: null, stdout: '', stderr: 'Invalid data found when processing input' }
+    },
+  }
+  const extract = buildFfmpegTools(cfg, leaky).find((t) => t.name === 'ffmpeg_extract')
+  await assert.rejects(() => extract.execute({ input, what: 'audio', output }), /Invalid data/)
+  assert.equal(existsSync(output), false, '失败后应清掉本次创建的空文件')
+  const preexisting = join(dir, 'keep.m4a')
+  writeFileSync(preexisting, 'user data')
+  await assert.rejects(() => extract.execute({ input, what: 'audio', output: preexisting }), /Invalid data/)
+  assert.equal(readFileSync(preexisting, 'utf8'), 'user data', '运行前已存在的文件不能被删')
+})
+
+test('ffmpeg_cut reports a shorter result without attributing it to an earlier keyframe', async () => {
+  const runner = makeRunner([{}, { stdout: JSON.stringify({ format: { duration: '9' } }) }])
+  const cut = buildFfmpegTools(cfg, runner).find(t => t.name === 'ffmpeg_cut')
+  const value = await cut.execute({ input, duration: 15 })
+  assert.equal(value.duration, 15)
+  assert.equal(value.actualDuration, 9)
+  assert.match(cut.output.render({}, value)[0].text, /请求 15\.000 秒，实际 9\.000 秒/)
+  assert.match(value.note, /短于请求/)
+})
+
+test('failed or cancelled subtitle writes preserve an existing destination, even with overwrite enabled', async () => {
+  const output = join(dir, 'existing.mkv')
+  writeFileSync(output, 'previous contents')
+  for (const cancel of [false, true]) {
+    const controller = new AbortController()
+    const calls = []
+    const runner = { async run(argv) {
+      const staged = argv.at(-1)
+      calls.push(staged)
+      writeFileSync(staged, 'partial')
+      if (cancel) controller.abort(new Error('cancelled during extraction'))
+      return { exitCode: cancel ? 0 : 1, signal: null, stdout: '', stderr: 'Could not write header: Permission denied' }
+    } }
+    const tool = buildFfmpegTools(resolveConfig({ overwrite: true }), runner).find(t => t.name === 'ffmpeg_extract')
+    await assert.rejects(tool.execute({ input, what: 'subtitle', output }, { signal: controller.signal }), cancel ? /cancelled/ : /Permission denied/)
+    assert.equal(calls.length, 1)
+    assert.equal(existsSync(dirname(calls[0])), false)
+    assert.equal(readFileSync(output, 'utf8'), 'previous contents')
+  }
+})
+
+test('two parallel subtitle extractions keep both outputs when overwriting is disabled', async () => {
+  const output = join(dir, 'parallel.srt')
+  const ready = Promise.withResolvers()
+  const staged = []
+  const runner = { async run(argv) {
+    const file = argv.at(-1)
+    staged.push(file)
+    writeFileSync(file, 'subtitle ' + staged.length)
+    if (staged.length === 2) ready.resolve()
+    await ready.promise
+    return { exitCode: 0, signal: null, stdout: '', stderr: '' }
+  } }
+  const tool = buildFfmpegTools(resolveConfig({}), runner).find(t => t.name === 'ffmpeg_extract')
+  const args = { input, what: 'subtitle', output }
+  const files = (await Promise.all([tool.execute(args), tool.execute(args)])).map(v => v.output)
+  assert.deepEqual(files.sort(), [output, join(dir, 'parallel_1.srt')].sort())
+  assert.deepEqual(files.map(f => readFileSync(f, 'utf8')).sort(), ['subtitle 1','subtitle 2'])
+  assert(staged.every(f => !existsSync(dirname(f))))
 })
 
 test('cleanup', () => { rmSync(dir, { recursive: true, force: true }) })
