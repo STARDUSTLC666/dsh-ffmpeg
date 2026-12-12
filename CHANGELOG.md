@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.7.24 (2026-12-12)
+
+- 关闭本插件的自动检查时，同时取消排队与进行中的后台检查，忽略迟到结果。手动检查和其他插件不受影响；重启时保留完整的插件更新缓存并跳过损坏记录。
+- Cancel queued and in-flight background checks per plugin without interrupting manual checks or other plugins. Keep the complete update cache across restarts and skip malformed records.
+- 避免迟到的轮询结果覆盖更新页面的新状态。
+- Prevent a delayed poll from replacing a newer status in the update controls.
+
 ## 0.7.23 (2026-12-04)
 
 - MP4 内嵌的 mov_text 字幕现在可导出为 SRT、WebVTT 或 ASS。提取到 MKV 或 MP4 时优先复制字幕轨，编码不兼容时再转换。失败或取消会保留已有目标文件。
