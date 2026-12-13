@@ -2,9 +2,9 @@
 
 # FFmpeg
 
-> **Turn existing audio and video into the deliverable you need — no raw FFmpeg flags required.**
+> **Cut a clip from a recording, add subtitles and export a video or GIF.**
 
-Local FFmpeg / FFprobe media plugin for DeepSeek Harness (`>=0.2.2-rc.3`) with Windows-safe filter path escaping and non-destructive output defaults.
+Check duration, frame size and audio tracks with FFprobe. DeepSeek Harness then uses your local FFmpeg installation to trim, join or transcode files. You can also extract frames or adjust volume. Originals are kept by default. Requires DSH `>=0.2.2-rc.3`.
 
 [![npm](https://img.shields.io/npm/v/dsh-ffmpeg)](https://www.npmjs.com/package/dsh-ffmpeg) [![downloads](https://raw.githubusercontent.com/STARDUSTLC666/dsh-suite/npm-downloads/assets/dsh-ffmpeg-downloads.svg)](https://www.npmjs.com/package/dsh-ffmpeg) [![total downloads](https://raw.githubusercontent.com/STARDUSTLC666/dsh-suite/npm-downloads/assets/dsh-ffmpeg-total-downloads.svg)](https://www.npmjs.com/package/dsh-ffmpeg)
 

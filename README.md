@@ -2,9 +2,9 @@
 
 # FFmpeg
 
-> **不用记 FFmpeg 复杂参数，一句话把音视频处理成所需成品。**
+> **从长视频里截取片段，配上字幕，导出视频或 GIF。**
 
-DeepSeek Harness（`>=0.2.2-rc.3`）本机音视频处理插件：封装 FFmpeg / FFprobe 常用操作，兼容 Windows 滤镜路径转义，并默认绝不覆盖源文件。
+先用本机 FFprobe 查看时长、画面尺寸和音轨，再让 DeepSeek Harness 调用 FFmpeg 剪辑、拼接或转码。也可以提取静帧或调整音量，默认保留源文件。需要 DSH `>=0.2.2-rc.3`。
 
 [![npm](https://img.shields.io/npm/v/dsh-ffmpeg)](https://www.npmjs.com/package/dsh-ffmpeg) [![downloads](https://raw.githubusercontent.com/STARDUSTLC666/dsh-suite/npm-downloads/assets/dsh-ffmpeg-downloads.svg)](https://www.npmjs.com/package/dsh-ffmpeg) [![total downloads](https://raw.githubusercontent.com/STARDUSTLC666/dsh-suite/npm-downloads/assets/dsh-ffmpeg-total-downloads.svg)](https://www.npmjs.com/package/dsh-ffmpeg)
 
